@@ -10,4 +10,6 @@ import os
 
 # Значения по умолчанию для тестов: не читаем реальный .env
 os.environ.setdefault("ENVIRONMENT", "test")
-os.environ.setdefault("DATABASE_URL", "postgresql+asyncpg://hookpost:hookpost@localhost:5432/hookpost")
+os.environ.setdefault(
+    "DATABASE_URL", "postgresql+asyncpg://hookpost:hookpost@localhost:5432/hookpost"
+)

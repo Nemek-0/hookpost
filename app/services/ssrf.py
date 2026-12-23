@@ -41,7 +41,7 @@ async def assert_public_url(url: str, *, allow_private: bool = False) -> None:
         return
 
     infos = await asyncio.to_thread(socket.getaddrinfo, parsed.hostname, None)
-    addresses = {info[4][0] for info in infos}
+    addresses = {str(info[4][0]) for info in infos}
     if not addresses:
         raise UnsafeURLError("host did not resolve")
 

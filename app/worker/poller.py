@@ -24,7 +24,8 @@ async def run_poller() -> None:
         batch_size=settings.delivery_batch_size,
         poll_interval=settings.delivery_poll_interval,
     )
-    while True:
+    # stub: реальный poller будет ждать события/таймер (asyncio.Event), а не sleep
+    while True:  # noqa: ASYNC110
         await asyncio.sleep(settings.delivery_poll_interval)
 
 
