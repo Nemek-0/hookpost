@@ -17,3 +17,8 @@ class DeliveryOut(BaseModel):
     next_attempt_at: datetime
     response_status: int | None
     last_error: str | None
+
+
+class DeliveryPage(BaseModel):
+    items: list[DeliveryOut]
+    next_cursor: str | None = None

@@ -97,6 +97,13 @@ curl -X POST http://localhost:8000/v1/events \
 
 # 3. Посмотреть событие и его доставки
 curl http://localhost:8000/v1/events/<event_id> -H "Authorization: Bearer $KEY"
+
+# 4. Список доставок: фильтры status/endpoint_id/event_id + keyset-курсор
+curl "http://localhost:8000/v1/deliveries?status=failed&limit=50" -H "Authorization: Bearer $KEY"
+# -> {"items":[...],"next_cursor":"..."}; следующая страница — ?cursor=<next_cursor>
+
+# 5. Переиграть доставку (из DLQ или успешную) — вернётся в pending
+curl -X POST http://localhost:8000/v1/deliveries/<delivery_id>/replay -H "Authorization: Bearer $KEY"
 ```
 
 Всё в Docker (api + worker + db + redis + sink):
@@ -128,7 +135,7 @@ docker compose up --build
 - [x] `POST /v1/events` с идемпотентностью (`Idempotency-Key`, `ON CONFLICT DO NOTHING`),
       событие + доставки одной транзакцией; endpoints CRUD + rotate-secret
 - [x] CI (GitHub Actions: ruff + mypy + pytest)
-- [ ] `GET /v1/deliveries` (фильтры, cursor-пагинация) и `POST /v1/deliveries/{id}/replay`
+- [x] `GET /v1/deliveries` (фильтры, keyset-курсор) и `POST /v1/deliveries/{id}/replay`
 - [ ] Poller + dispatcher с `SKIP LOCKED`; подпись и SSRF при доставке; DLQ
 - [ ] Дашборд доставок
 - [ ] Деплой и нагрузочный тест (Locust), цифры в README

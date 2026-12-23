@@ -30,7 +30,7 @@ async def create_endpoint(
     try:
         await assert_public_url(url, allow_private=settings.allow_private_endpoints)
     except UnsafeURLError as exc:
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from exc
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
 
     endpoint = Endpoint(
         tenant_id=tenant.id,
