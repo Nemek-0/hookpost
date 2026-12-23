@@ -13,3 +13,4 @@ os.environ.setdefault("ENVIRONMENT", "test")
 os.environ.setdefault(
     "DATABASE_URL", "postgresql+asyncpg://hookpost:hookpost@localhost:5432/hookpost"
 )
+os.environ.setdefault("ALLOW_PRIVATE_ENDPOINTS", "true")

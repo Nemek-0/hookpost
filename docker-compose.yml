@@ -38,7 +38,7 @@ services:
       - "8000:8000"
     volumes:
       - ./app:/app/app
-      - ./alembic:/app/alembic
+      - ./migrations:/app/migrations
     depends_on:
       db:
         condition: service_healthy

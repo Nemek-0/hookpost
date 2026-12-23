@@ -3,7 +3,8 @@
 Надёжная доставка вебхуков: at-least-once, HMAC-подписи, ретраи с экспоненциальным backoff,
 dead-letter queue и replay.
 
-> **Статус:** скелет. Модели, миграции и API — в работе; доставка пока не реализована.
+> **Статус:** в разработке. Готово: API приёма событий (auth, endpoints, идемпотентность),
+> модель доставок и миграции. В работе: воркер доставки, DLQ/replay, дашборд.
 
 ## Зачем
 
@@ -37,15 +38,16 @@ flowchart LR
 app/
   main.py               # create_app, lifespan, /metrics
   api/
-    deps.py             # SessionDep, (TODO: TenantDep)
+    deps.py             # SessionDep, TenantDep (Bearer API-ключ)
     v1/                 # events, endpoints, deliveries, health
+  cli.py                # python -m app.cli create-tenant "Demo"
   core/                 # config, logging, security
   db/                   # Base, engine, session
   models/               # Tenant, Endpoint, Event, Delivery, DeliveryAttempt
   schemas/              # Pydantic-схемы запросов/ответов
   services/             # signing, backoff, ssrf, delivery
   worker/               # poller, dispatcher (python -m app.worker)
-alembic/                # миграции
+migrations/             # Alembic-миграции
 tests/                  # unit + integration
 sink/                   # фейковый получатель для e2e и демо
 docs/adr/               # архитектурные решения
@@ -67,6 +69,34 @@ uv run uvicorn app.main:app --reload
 curl http://localhost:8000/health
 curl http://localhost:8000/ready
 open http://localhost:8000/docs
+```
+
+Создать тенанта и получить API-ключ (показывается один раз):
+
+```bash
+uv run python -m app.cli create-tenant "Demo"
+# -> api_key: hp_...
+```
+
+Пример работы с API:
+
+```bash
+KEY=hp_...   # ключ из предыдущего шага
+
+# 1. Зарегистрировать endpoint, куда доставлять события
+curl -X POST http://localhost:8000/v1/endpoints \
+  -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
+  -d '{"url":"http://localhost:9000/hook","event_types":["invoice.paid"]}'
+
+# 2. Отправить событие (Idempotency-Key защищает от дублей при ретраях клиента)
+curl -X POST http://localhost:8000/v1/events \
+  -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
+  -H "Idempotency-Key: order-42" \
+  -d '{"type":"invoice.paid","payload":{"order_id":42,"amount":1000}}'
+# -> 202 {"id":"...","delivery_count":1,...}; повтор с тем же ключом -> 200 и тот же id
+
+# 3. Посмотреть событие и его доставки
+curl http://localhost:8000/v1/events/<event_id> -H "Authorization: Bearer $KEY"
 ```
 
 Всё в Docker (api + worker + db + redis + sink):
@@ -94,10 +124,11 @@ docker compose up --build
 - [x] HMAC-подписи и верификация (+ тесты)
 - [x] Расписание backoff (+ тесты)
 - [x] SSRF-защита (+ тесты)
-- [ ] Auth по API-ключу (tenants)
-- [ ] `POST /v1/events` с идемпотентностью
-- [ ] Poller + dispatcher с `SKIP LOCKED`
-- [ ] DLQ и replay
+- [x] Auth по API-ключу (tenants): ключ показывается один раз, в БД — HMAC-хэш
+- [x] `POST /v1/events` с идемпотентностью (`Idempotency-Key`, `ON CONFLICT DO NOTHING`),
+      событие + доставки одной транзакцией; endpoints CRUD + rotate-secret
+- [x] CI (GitHub Actions: ruff + mypy + pytest)
+- [ ] `GET /v1/deliveries` (фильтры, cursor-пагинация) и `POST /v1/deliveries/{id}/replay`
+- [ ] Poller + dispatcher с `SKIP LOCKED`; подпись и SSRF при доставке; DLQ
 - [ ] Дашборд доставок
-- [ ] CI (ruff + mypy + pytest) и деплой
-- [ ] Нагрузочный тест (Locust) и цифры в README
+- [ ] Деплой и нагрузочный тест (Locust), цифры в README

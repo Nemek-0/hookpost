@@ -2,7 +2,9 @@ from datetime import datetime
 from typing import Any
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, Field
+
+from app.schemas.delivery import DeliveryOut
 
 
 class EventIn(BaseModel):
@@ -10,9 +12,15 @@ class EventIn(BaseModel):
     payload: dict[str, Any] = Field(examples=[{"invoice_id": "inv_123", "amount": 1000}])
 
 
-class EventOut(BaseModel):
-    model_config = ConfigDict(from_attributes=True)
-
+class EventAccepted(BaseModel):
     id: UUID
     type: str
     created_at: datetime
+    delivery_count: int
+
+
+class EventDetail(BaseModel):
+    id: UUID
+    type: str
+    created_at: datetime
+    deliveries: list[DeliveryOut]

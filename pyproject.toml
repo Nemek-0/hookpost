@@ -40,7 +40,7 @@ packages = ["app"]
 line-length = 100
 target-version = "py312"
 src = ["."]
-extend-exclude = ["alembic/versions"]
+extend-exclude = ["migrations/versions"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM", "ASYNC", "RUF"]

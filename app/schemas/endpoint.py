@@ -19,3 +19,13 @@ class EndpointOut(BaseModel):
     event_types: list[str]
     is_active: bool
     created_at: datetime
+
+
+class EndpointCreated(EndpointOut):
+    """Ответ при создании: секрет подписи показывается один раз."""
+
+    secret: str
+
+
+class SecretOut(BaseModel):
+    secret: str
