@@ -19,3 +19,6 @@ htmlcov/
 .vscode/
 .DS_Store
 Thumbs.db
+
+# Локальный журнал работы (не коммитим)
+WORKLOG.md
