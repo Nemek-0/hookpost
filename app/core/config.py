@@ -33,6 +33,9 @@ class Settings(BaseSettings):
     delivery_poll_interval: float = 1.0
     delivery_max_concurrency: int = 50
     delivery_max_response_bytes: int = 64 * 1024
+    # Lease на доставку в статусе delivering: если воркер упал, через это время
+    # строка вернётся в очередь. Должен быть заметно больше delivery_total_timeout.
+    delivery_lock_timeout: float = 120.0
 
 
 @lru_cache

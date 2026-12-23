@@ -4,7 +4,8 @@
 dead-letter queue и replay.
 
 > **Статус:** в разработке. Готово: API приёма событий (auth, endpoints, идемпотентность),
-> модель доставок и миграции. В работе: воркер доставки, DLQ/replay, дашборд.
+> воркер доставки (SKIP LOCKED, HMAC, SSRF, ретраи с backoff, DLQ + replay).
+> В работе: метрики/rate limiting, дашборд, деплой.
 
 ## Зачем
 
@@ -32,6 +33,39 @@ flowchart LR
 
 Подробности решений — в [docs/adr](docs/adr).
 
+## Доставка
+
+Воркер (`python -m app.worker`) — отдельный процесс из того же образа, что и API:
+
+1. **Recovery**: доставки в `delivering` с истёкшим `locked_until` возвращаются в очередь
+   (или в `failed`, если попытки исчерпаны).
+2. **Захват пачки**: `UPDATE ... WHERE id IN (SELECT ... FOR UPDATE SKIP LOCKED LIMIT batch)`
+   → `status='delivering'`, `attempts += 1`, `locked_until = now() + lease`.
+   Несколько воркеров берут разные строки; lease восстанавливает работу после падения.
+3. **Отправка**: `POST` на URL endpoint'а (httpx, таймауты, без редиректов), SSRF-проверка
+   перед каждой попыткой, подпись `X-Signature: t=<unix>,v1=<hmac_sha256(secret, "{t}.{body}")>`.
+
+Тело вебхука — компактный JSON:
+
+```json
+{"id":"<event uuid>","type":"invoice.paid","created_at":"2026-01-02T03:04:05+00:00","data":{"order_id":42}}
+```
+
+Заголовки: `X-Signature`, `X-Event-Id`, `X-Event-Type`, `X-Attempt`, `User-Agent: Hookpost/0.1`.
+
+Классификация результата:
+
+| Ответ | Итог |
+|---|---|
+| 2xx | `succeeded` |
+| 408, 429, 5xx, таймаут, сетевая ошибка | `retrying` с backoff 1м → 5м → 30м → 2ч → 6ч → 24ч (±10% jitter); после `delivery_max_attempts` — `failed` |
+| прочие 4xx, 3xx, unsafe URL (SSRF) | `failed` сразу, без ретраев |
+
+`failed` — это DLQ: воркер такие доставки не трогает, переиграть можно через
+`POST /v1/deliveries/{id}/replay` (сброс в `pending`, `attempts=0`). Каждая попытка пишется
+в `delivery_attempts` (код, ошибка, длительность). Гарантия — **at-least-once**: получатель
+должен быть готов к дублю (дедупликация по `event.id` из тела или `X-Event-Id`).
+
 ## Структура
 
 ```
@@ -45,8 +79,11 @@ app/
   db/                   # Base, engine, session
   models/               # Tenant, Endpoint, Event, Delivery, DeliveryAttempt
   schemas/              # Pydantic-схемы запросов/ответов
-  services/             # signing, backoff, ssrf, delivery
-  worker/               # poller, dispatcher (python -m app.worker)
+  services/             # signing, backoff, ssrf, delivery (httpx + классификация)
+  worker/               # python -m app.worker
+    queue.py            # claim_batch (SKIP LOCKED + lease), recover_stale_deliveries
+    dispatcher.py       # параллельная отправка, record_result (+ delivery_attempts)
+    poller.py           # цикл воркера, graceful shutdown по SIGINT/SIGTERM
 migrations/             # Alembic-миграции
 tests/                  # unit + integration
 sink/                   # фейковый получатель для e2e и демо
@@ -61,6 +98,13 @@ uv sync
 docker compose up -d db redis
 uv run alembic upgrade head
 uv run uvicorn app.main:app --reload
+```
+
+Воркер доставки и фейковый получатель — в отдельных терминалах:
+
+```bash
+uv run python -m app.worker
+uv run uvicorn sink.main:app --port 9000
 ```
 
 Проверка:
@@ -136,6 +180,13 @@ docker compose up --build
       событие + доставки одной транзакцией; endpoints CRUD + rotate-secret
 - [x] CI (GitHub Actions: ruff + mypy + pytest)
 - [x] `GET /v1/deliveries` (фильтры, keyset-курсор) и `POST /v1/deliveries/{id}/replay`
-- [ ] Poller + dispatcher с `SKIP LOCKED`; подпись и SSRF при доставке; DLQ
+- [x] Воркер доставки: `SKIP LOCKED` + lease, recovery после падения воркера,
+      httpx с таймаутами/лимитами, HMAC-подпись, SSRF перед каждой попыткой,
+      ограничение чтения ответа, классификация 2xx/4xx/5xx, backoff, DLQ (`failed`),
+      `delivery_attempts`, graceful shutdown по SIGTERM
+- [x] Тесты воркера: unit (подпись, классификация, таймаут, сеть, SSRF, лимит чтения) +
+      integration на Postgres: ретраи, DLQ, replay, истёкший lease, e2e через реальный
+      uvicorn-sink
+- [ ] Метрики Prometheus, rate limiting (Redis), `GET /v1/stats`
 - [ ] Дашборд доставок
 - [ ] Деплой и нагрузочный тест (Locust), цифры в README

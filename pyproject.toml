@@ -50,7 +50,7 @@ ignore = ["B008", "RUF001", "RUF002", "RUF003"]
 [tool.mypy]
 python_version = "3.12"
 plugins = ["pydantic.mypy"]
-exclude = ["alembic/versions"]
+exclude = ["migrations/versions"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
