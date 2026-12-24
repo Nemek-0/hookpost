@@ -4,8 +4,9 @@
 dead-letter queue и replay.
 
 > **Статус:** в разработке. Готово: API приёма событий (auth, endpoints, идемпотентность),
-> воркер доставки (SKIP LOCKED, HMAC, SSRF, ретраи с backoff, DLQ + replay).
-> В работе: метрики/rate limiting, дашборд, деплой.
+> воркер доставки (SKIP LOCKED, HMAC, SSRF, ретраи с backoff, DLQ + replay),
+> наблюдаемость (request_id, метрики Prometheus, rate limiting в Redis, `/v1/dlq`,
+> `/v1/stats`, retention попыток). В работе: дашборд, деплой.
 
 ## Зачем
 
@@ -26,9 +27,11 @@ dead-letter queue и replay.
 flowchart LR
     C[Client] -->|POST /v1/events| API[FastAPI]
     API -->|одна транзакция| DB[(Postgres)]
+    API -->|token bucket| R[(Redis)]
     W[Worker] -->|SKIP LOCKED| DB
     W -->|POST + HMAC| E[Client endpoint]
     E -->|2xx| W
+    P[Prometheus] -->|GET /metrics| API
 ```
 
 Подробности решений — в [docs/adr](docs/adr).
@@ -66,24 +69,61 @@ flowchart LR
 в `delivery_attempts` (код, ошибка, длительность). Гарантия — **at-least-once**: получатель
 должен быть готов к дублю (дедупликация по `event.id` из тела или `X-Event-Id`).
 
+## Наблюдаемость и эксплуатация
+
+- **Request ID**: API принимает `X-Request-ID` (до 64 символов) или генерирует свой и возвращает
+  его в ответе. ID попадает в structlog-контекст, поэтому все события запроса
+  (`event.accepted`, `request.completed` и т.п.) логируются с ним.
+- **Метрики** — два таргета для Prometheus, потому что процессы разные:
+  - API `GET /metrics` — HTTP-метрики от `prometheus-fastapi-instrumentator`
+    (`http_requests_total`, `http_request_duration_seconds` и т.п.);
+  - воркер `GET /metrics` на `WORKER_METRICS_PORT` (по умолчанию 9100; `0` — выключить) —
+    предметные метрики доставок:
+    - `hookpost_deliveries_total{status}` — доставки, дошедшие до терминального статуса;
+    - `hookpost_delivery_attempts_total{result}` — исходы отдельных попыток;
+    - `hookpost_delivery_attempt_duration_seconds` — гистограмма длительности попытки;
+    - `hookpost_deliveries_queue_size` — сколько доставок ждёт отправки (`pending + retrying`).
+- **Rate limiting**: token bucket на тенанта в Redis (один Lua-скрипт: атомарно читает/пишет
+  bucket и берёт время из Redis `TIME`, поэтому часы API-инстансов не важны). По умолчанию
+  20 событий/с, burst 40 (`RATE_LIMIT_EVENTS_PER_SECOND`, `RATE_LIMIT_EVENTS_BURST`; `<= 0` —
+  выключить). При превышении — `429` с `Retry-After`. Если Redis недоступен, лимитер
+  работает fail-open: приём событий важнее, факт пишется в лог.
+- **DLQ**: `GET /v1/dlq` — доставки со `status=failed`, те же фильтры и keyset-курсор, что у
+  `/v1/deliveries`; повтор — `POST /v1/deliveries/{id}/replay`.
+- **Статистика**: `GET /v1/stats?since=...&until=...` (по умолчанию последние 24 часа) —
+  события, доставки по статусам, `in_flight`, `success_rate`, число попыток и
+  `p95_attempt_ms` (`percentile_cont(0.95)`). Например:
+
+  ```bash
+  curl "http://localhost:8000/v1/stats?since=2026-01-01T00:00:00Z&until=2026-01-02T00:00:00Z" \
+    -H "Authorization: Bearer $KEY"
+  # {"since":"...","until":"...","events":120,"deliveries":240,"succeeded":235,"failed":4,
+  #  "in_flight":1,"success_rate":0.9833,"attempts":251,"p95_attempt_ms":184.2}
+  ```
+
+- **Retention**: воркер удаляет записи `delivery_attempts` старше
+  `DELIVERY_ATTEMPT_RETENTION_DAYS` (по умолчанию 30) при старте и раз в
+  `DELIVERY_CLEANUP_INTERVAL_SECONDS` (по умолчанию 3600). Сами события и доставки не чистятся.
+
 ## Структура
 
 ```
 app/
-  main.py               # create_app, lifespan, /metrics
+  main.py               # create_app, lifespan, /metrics, RequestContextMiddleware
   api/
-    deps.py             # SessionDep, TenantDep (Bearer API-ключ)
-    v1/                 # events, endpoints, deliveries, health
+    deps.py             # SessionDep, TenantDep (Bearer API-ключ), enforce_event_rate_limit
+    v1/                 # events, endpoints, deliveries (+ /dlq), stats, health
   cli.py                # python -m app.cli create-tenant "Demo"
-  core/                 # config, logging, security
+  core/                 # config, logging, security, middleware (request_id), metrics, redis
   db/                   # Base, engine, session
   models/               # Tenant, Endpoint, Event, Delivery, DeliveryAttempt
   schemas/              # Pydantic-схемы запросов/ответов
-  services/             # signing, backoff, ssrf, delivery (httpx + классификация)
+  services/             # signing, backoff, ssrf, delivery (httpx + классификация), rate_limit
   worker/               # python -m app.worker
     queue.py            # claim_batch (SKIP LOCKED + lease), recover_stale_deliveries
-    dispatcher.py       # параллельная отправка, record_result (+ delivery_attempts)
-    poller.py           # цикл воркера, graceful shutdown по SIGINT/SIGTERM
+    dispatcher.py       # параллельная отправка, record_result (+ delivery_attempts), метрики
+    poller.py           # цикл воркера, /metrics на отдельном порту, graceful shutdown
+    maintenance.py      # purge_expired_attempts (retention)
 migrations/             # Alembic-миграции
 tests/                  # unit + integration
 sink/                   # фейковый получатель для e2e и демо
@@ -148,6 +188,14 @@ curl "http://localhost:8000/v1/deliveries?status=failed&limit=50" -H "Authorizat
 
 # 5. Переиграть доставку (из DLQ или успешную) — вернётся в pending
 curl -X POST http://localhost:8000/v1/deliveries/<delivery_id>/replay -H "Authorization: Bearer $KEY"
+
+# 6. DLQ (только failed) и сводка за сутки
+curl "http://localhost:8000/v1/dlq?limit=50" -H "Authorization: Bearer $KEY"
+curl "http://localhost:8000/v1/stats" -H "Authorization: Bearer $KEY"
+
+# 7. Метрики Prometheus: HTTP — у API, доставки — у воркера (порт 9100)
+curl http://localhost:8000/metrics
+curl http://localhost:9100/metrics
 ```
 
 Всё в Docker (api + worker + db + redis + sink):
@@ -187,6 +235,11 @@ docker compose up --build
 - [x] Тесты воркера: unit (подпись, классификация, таймаут, сеть, SSRF, лимит чтения) +
       integration на Postgres: ретраи, DLQ, replay, истёкший lease, e2e через реальный
       uvicorn-sink
-- [ ] Метрики Prometheus, rate limiting (Redis), `GET /v1/stats`
+- [x] Наблюдаемость и эксплуатация: `X-Request-ID` в контексте structlog, метрики Prometheus
+      (API `/metrics` — HTTP; воркер `/metrics` на 9100 — `hookpost_deliveries_total{status}`,
+      `hookpost_delivery_attempts_total{result}`, гистограмма длительности,
+      `hookpost_deliveries_queue_size`), token bucket rate limiting в Redis
+      (429 + `Retry-After`, fail-open), `GET /v1/dlq`, `GET /v1/stats` (success rate, p95),
+      retention `delivery_attempts` в воркере
 - [ ] Дашборд доставок
 - [ ] Деплой и нагрузочный тест (Locust), цифры в README

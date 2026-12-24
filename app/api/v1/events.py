@@ -2,11 +2,11 @@ from typing import Annotated
 from uuid import UUID
 
 import structlog
-from fastapi import APIRouter, Header, HTTPException, Response, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Response, status
 from sqlalchemy import any_, func, literal, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
-from app.api.deps import SessionDep, TenantDep
+from app.api.deps import SessionDep, TenantDep, enforce_event_rate_limit
 from app.models.delivery import Delivery, DeliveryStatus
 from app.models.endpoint import Endpoint
 from app.models.event import Event
@@ -31,7 +31,12 @@ async def _matching_endpoints(
     return list((await session.scalars(stmt)).all())
 
 
-@router.post("", status_code=status.HTTP_202_ACCEPTED, response_model=EventAccepted)
+@router.post(
+    "",
+    status_code=status.HTTP_202_ACCEPTED,
+    response_model=EventAccepted,
+    dependencies=[Depends(enforce_event_rate_limit)],
+)
 async def create_event(
     payload: EventIn,
     session: SessionDep,

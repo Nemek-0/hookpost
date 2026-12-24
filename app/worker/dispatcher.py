@@ -11,6 +11,11 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import settings
+from app.core.metrics import (
+    DELIVERIES_TOTAL,
+    DELIVERY_ATTEMPT_DURATION_SECONDS,
+    DELIVERY_ATTEMPTS_TOTAL,
+)
 from app.models.delivery import Delivery, DeliveryAttempt, DeliveryStatus
 from app.services.backoff import next_delay
 from app.services.delivery import DeliveryResult, deliver
@@ -72,6 +77,17 @@ async def record_result(
             )
         )
         await session.commit()
+
+        attempt_result = (
+            "succeeded"
+            if result.ok
+            else ("retrying" if delivery.status is DeliveryStatus.retrying else "failed")
+        )
+        DELIVERY_ATTEMPTS_TOTAL.labels(result=attempt_result).inc()
+        if result.duration_ms is not None:
+            DELIVERY_ATTEMPT_DURATION_SECONDS.observe(result.duration_ms / 1000)
+        if delivery.status in (DeliveryStatus.succeeded, DeliveryStatus.failed):
+            DELIVERIES_TOTAL.labels(status=delivery.status.value).inc()
 
         log.info(
             "delivery.attempt_recorded",

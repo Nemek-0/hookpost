@@ -34,6 +34,8 @@ services:
       DATABASE_URL: postgresql+asyncpg://hookpost:hookpost@db:5432/hookpost
       REDIS_URL: redis://redis:6379/0
       ENVIRONMENT: local
+      # sink живёт в docker-сети по приватному адресу — для локального compose разрешаем
+      ALLOW_PRIVATE_ENDPOINTS: "true"
     ports:
       - "8000:8000"
     volumes:
@@ -52,6 +54,9 @@ services:
       DATABASE_URL: postgresql+asyncpg://hookpost:hookpost@db:5432/hookpost
       REDIS_URL: redis://redis:6379/0
       ENVIRONMENT: local
+      ALLOW_PRIVATE_ENDPOINTS: "true"
+    ports:
+      - "9100:9100"  # /metrics воркера (метрики доставок)
     volumes:
       - ./app:/app/app
     depends_on:

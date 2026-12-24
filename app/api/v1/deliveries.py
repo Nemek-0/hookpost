@@ -5,6 +5,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Query, status
 from sqlalchemy import Select, and_, or_, select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import SessionDep, TenantDep
 from app.models.delivery import Delivery, DeliveryStatus
@@ -12,6 +13,7 @@ from app.models.event import Event
 from app.schemas.delivery import DeliveryOut, DeliveryPage
 
 router = APIRouter(prefix="/deliveries", tags=["deliveries"])
+dlq_router = APIRouter(prefix="/dlq", tags=["deliveries"])
 
 
 def _encode_cursor(delivery: Delivery) -> str:
@@ -39,23 +41,23 @@ def _owned_delivery_query(tenant_id: UUID) -> Select[Delivery]:
     )
 
 
-@router.get("", response_model=DeliveryPage)
-async def list_deliveries(
-    session: SessionDep,
-    tenant: TenantDep,
-    status_filter: DeliveryStatus | None = Query(default=None, alias="status"),
-    endpoint_id: UUID | None = None,
-    event_id: UUID | None = None,
-    limit: int = Query(default=50, ge=1, le=200),
-    cursor: str | None = None,
+async def _delivery_page(
+    session: AsyncSession,
+    tenant_id: UUID,
+    *,
+    status_filter: DeliveryStatus | None,
+    endpoint_id: UUID | None,
+    event_id: UUID | None,
+    limit: int,
+    cursor: str | None,
 ) -> DeliveryPage:
-    """Список доставок тенанта: новые сверху, фильтры + keyset-пагинация по курсору.
+    """Общая выборка для /v1/deliveries и /v1/dlq: фильтры + keyset-пагинация.
 
     Почему keyset, а не OFFSET: при постоянной вставке доставок OFFSET «съезжает»
     и элементы дублируются/пропадают. Курсор фиксирует (created_at, id) последнего
     элемента, поэтому страницы стыкуются без пропусков и дублей.
     """
-    stmt = _owned_delivery_query(tenant.id)
+    stmt = _owned_delivery_query(tenant_id)
 
     if status_filter is not None:
         stmt = stmt.where(Delivery.status == status_filter)
@@ -82,6 +84,49 @@ async def list_deliveries(
     return DeliveryPage(
         items=[DeliveryOut.model_validate(delivery) for delivery in page],
         next_cursor=next_cursor,
+    )
+
+
+@router.get("", response_model=DeliveryPage)
+async def list_deliveries(
+    session: SessionDep,
+    tenant: TenantDep,
+    status_filter: DeliveryStatus | None = Query(default=None, alias="status"),
+    endpoint_id: UUID | None = None,
+    event_id: UUID | None = None,
+    limit: int = Query(default=50, ge=1, le=200),
+    cursor: str | None = None,
+) -> DeliveryPage:
+    """Список доставок тенанта: новые сверху, фильтры + keyset-пагинация по курсору."""
+    return await _delivery_page(
+        session,
+        tenant.id,
+        status_filter=status_filter,
+        endpoint_id=endpoint_id,
+        event_id=event_id,
+        limit=limit,
+        cursor=cursor,
+    )
+
+
+@dlq_router.get("", response_model=DeliveryPage)
+async def list_dlq(
+    session: SessionDep,
+    tenant: TenantDep,
+    endpoint_id: UUID | None = None,
+    event_id: UUID | None = None,
+    limit: int = Query(default=50, ge=1, le=200),
+    cursor: str | None = None,
+) -> DeliveryPage:
+    """DLQ: доставки, исчерпавшие попытки (status=failed). Повтор — POST .../replay."""
+    return await _delivery_page(
+        session,
+        tenant.id,
+        status_filter=DeliveryStatus.failed,
+        endpoint_id=endpoint_id,
+        event_id=event_id,
+        limit=limit,
+        cursor=cursor,
     )
 
 

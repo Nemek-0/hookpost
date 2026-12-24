@@ -1,24 +1,22 @@
 import asyncio
 import threading
 import time
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import Callable, Iterator
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID
 
 import httpx
 import pytest
-import pytest_asyncio
 import uvicorn
 from httpx import AsyncClient
-from sqlalchemy import delete, select, update
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 import sink.main as sink_module
 from app.core.config import settings
 from app.models.delivery import Delivery, DeliveryAttempt, DeliveryStatus
 from app.models.endpoint import Endpoint
-from app.models.event import Event
 from app.services.delivery import create_http_client
 from app.services.signing import verify
 from app.worker.poller import run_once, run_poller
@@ -48,20 +46,6 @@ class FakeReceiver:
 
     def client(self) -> httpx.AsyncClient:
         return httpx.AsyncClient(transport=httpx.MockTransport(self))
-
-
-@pytest_asyncio.fixture(autouse=True)
-async def _clean_delivery_tables(
-    session_factory: async_sessionmaker[AsyncSession],
-) -> AsyncIterator[None]:
-    """Очередь должна быть пустой до каждого теста: воркер забирает доставки всех тенантов."""
-    async with session_factory() as session:
-        await session.execute(delete(DeliveryAttempt))
-        await session.execute(delete(Delivery))
-        await session.execute(delete(Event))
-        await session.execute(delete(Endpoint))
-        await session.commit()
-    yield
 
 
 async def _create_endpoint(

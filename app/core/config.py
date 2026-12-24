@@ -36,6 +36,17 @@ class Settings(BaseSettings):
     # Lease на доставку в статусе delivering: если воркер упал, через это время
     # строка вернётся в очередь. Должен быть заметно больше delivery_total_timeout.
     delivery_lock_timeout: float = 120.0
+    # Retention: попытки старше N дней чистит воркер (раз в delivery_cleanup_interval_seconds)
+    delivery_attempt_retention_days: int = 30
+    delivery_cleanup_interval_seconds: float = 3600.0
+
+    # Rate limiting приёма событий на тенанта (token bucket в Redis); <= 0 — выключить
+    rate_limit_events_per_second: float = 20.0
+    rate_limit_events_burst: int = 40
+
+    # HTTP-порт /metrics у воркера (0 — не поднимать сервер метрик).
+    # Метрики доставок живут в процессе воркера, поэтому Prometheus скрейпит и его.
+    worker_metrics_port: int = 9100
 
 
 @lru_cache

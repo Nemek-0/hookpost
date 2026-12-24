@@ -7,6 +7,8 @@ from prometheus_fastapi_instrumentator import Instrumentator
 from app.api.v1.router import api_router
 from app.core.config import settings
 from app.core.logging import configure_logging
+from app.core.middleware import RequestContextMiddleware
+from app.core.redis import close_redis
 from app.db.session import engine
 
 
@@ -14,6 +16,7 @@ from app.db.session import engine
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     configure_logging()
     yield
+    await close_redis()
     await engine.dispose()
 
 
@@ -25,6 +28,7 @@ def create_app() -> FastAPI:
         lifespan=lifespan,
     )
     app.include_router(api_router)
+    app.add_middleware(RequestContextMiddleware)
 
     Instrumentator().instrument(app).expose(app, endpoint="/metrics", include_in_schema=False)
 

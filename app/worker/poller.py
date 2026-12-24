@@ -1,22 +1,43 @@
-"""Цикл воркера: recovery → захват пачки → параллельная доставка."""
+"""Цикл воркера: recovery → захват пачки → параллельная доставка + метрики/cleanup."""
 
 import asyncio
 import signal
+import time
 from collections.abc import Callable
 from contextlib import suppress
 
 import httpx
 import structlog
+from prometheus_client import start_http_server
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import settings
 from app.core.logging import configure_logging
+from app.core.metrics import DELIVERIES_QUEUE_SIZE
 from app.db.session import SessionLocal, engine
+from app.models.delivery import Delivery, DeliveryStatus
 from app.services.delivery import create_http_client
 from app.worker.dispatcher import dispatch_batch
+from app.worker.maintenance import purge_expired_attempts
 from app.worker.queue import claim_batch, recover_stale_deliveries
 
 log = structlog.get_logger(__name__)
+
+
+async def refresh_queue_metrics(session_factory: async_sessionmaker[AsyncSession]) -> int:
+    """Обновить gauge hookpost_deliveries_queue_size (pending + retrying)."""
+    async with session_factory() as session:
+        pending = (
+            await session.scalar(
+                select(func.count())
+                .select_from(Delivery)
+                .where(Delivery.status.in_((DeliveryStatus.pending, DeliveryStatus.retrying)))
+            )
+            or 0
+        )
+    DELIVERIES_QUEUE_SIZE.set(pending)
+    return pending
 
 
 async def run_once(
@@ -31,11 +52,13 @@ async def run_once(
 
     if recovered:
         log.warning("worker.stale_recovered", count=recovered)
-    if not claimed:
-        return 0
-
-    await dispatch_batch(claimed, session_factory=session_factory, client=client)
-    return len(claimed)
+    try:
+        if not claimed:
+            return 0
+        await dispatch_batch(claimed, session_factory=session_factory, client=client)
+        return len(claimed)
+    finally:
+        await refresh_queue_metrics(session_factory)
 
 
 async def run_poller(
@@ -52,11 +75,17 @@ async def run_poller(
         poll_interval=settings.delivery_poll_interval,
         max_concurrency=settings.delivery_max_concurrency,
         max_attempts=settings.delivery_max_attempts,
+        attempt_retention_days=settings.delivery_attempt_retention_days,
     )
 
     async with client_factory() as client:
+        await purge_expired_attempts(session_factory)
+        last_cleanup = time.monotonic()
         while not stop.is_set():
             processed = await run_once(session_factory, client)
+            if time.monotonic() - last_cleanup >= settings.delivery_cleanup_interval_seconds:
+                await purge_expired_attempts(session_factory)
+                last_cleanup = time.monotonic()
             if processed:
                 continue  # пачка была непустой — сразу смотрим следующую, без паузы
             with suppress(TimeoutError):
@@ -78,8 +107,18 @@ async def _amain() -> None:
         await engine.dispose()
 
 
+def start_metrics_server(port: int) -> bool:
+    """Поднять /metrics воркера на отдельном порту (метрики доставок — в его процессе)."""
+    if port <= 0:
+        return False
+    start_http_server(port, addr="0.0.0.0")
+    log.info("worker.metrics_started", port=port)
+    return True
+
+
 def main() -> None:
     configure_logging()
+    start_metrics_server(settings.worker_metrics_port)
     try:
         asyncio.run(_amain())
     except KeyboardInterrupt:

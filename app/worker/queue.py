@@ -16,6 +16,7 @@ from sqlalchemy import and_, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
+from app.core.metrics import DELIVERIES_TOTAL
 from app.models.delivery import Delivery, DeliveryStatus
 from app.models.endpoint import Endpoint
 from app.models.event import Event
@@ -74,6 +75,9 @@ async def recover_stale_deliveries(session: AsyncSession) -> int:
             .execution_options(synchronize_session=False)
         )
     ).all()
+    if exhausted:
+        # доставки, которые так и не были доставлены до истечения попыток, ушли в DLQ
+        DELIVERIES_TOTAL.labels(status=DeliveryStatus.failed.value).inc(len(exhausted))
     return len(exhausted) + len(requeued)
 
 
