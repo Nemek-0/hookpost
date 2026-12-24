@@ -31,6 +31,8 @@ class Delivery(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     __tablename__ = "deliveries"
     __table_args__ = (
         UniqueConstraint("event_id", "endpoint_id", name="uq_deliveries_event_endpoint"),
+        # Keyset-пагинация /v1/deliveries и /v1/dlq: ORDER BY created_at DESC, id DESC
+        Index("ix_deliveries_created_at_id", "created_at", "id"),
         # Частичный индекс под выборку «что пора доставить»
         Index(
             "ix_deliveries_due",
@@ -63,6 +65,10 @@ class DeliveryAttempt(UUIDPrimaryKeyMixin, Base):
     """История попыток — для дашборда и отладки."""
 
     __tablename__ = "delivery_attempts"
+    __table_args__ = (
+        # Retention-чистка воркером: DELETE ... WHERE created_at < cutoff без seq scan
+        Index("ix_delivery_attempts_created_at", "created_at"),
+    )
 
     delivery_id: Mapped[UUID] = mapped_column(
         ForeignKey("deliveries.id", ondelete="CASCADE"), index=True, nullable=False

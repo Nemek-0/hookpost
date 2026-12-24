@@ -55,6 +55,8 @@ services:
       REDIS_URL: redis://redis:6379/0
       ENVIRONMENT: local
       ALLOW_PRIVATE_ENDPOINTS: "true"
+      # в compose Prometheus/хост скрейпят воркер через проброшенный порт 9100
+      WORKER_METRICS_HOST: "0.0.0.0"
     ports:
       - "9100:9100"  # /metrics воркера (метрики доставок)
     volumes:

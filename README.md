@@ -32,6 +32,7 @@ flowchart LR
     W -->|POST + HMAC| E[Client endpoint]
     E -->|2xx| W
     P[Prometheus] -->|GET /metrics| API
+    P -->|GET /metrics :9100| W
 ```
 
 Подробности решений — в [docs/adr](docs/adr).
@@ -45,8 +46,10 @@ flowchart LR
 2. **Захват пачки**: `UPDATE ... WHERE id IN (SELECT ... FOR UPDATE SKIP LOCKED LIMIT batch)`
    → `status='delivering'`, `attempts += 1`, `locked_until = now() + lease`.
    Несколько воркеров берут разные строки; lease восстанавливает работу после падения.
-3. **Отправка**: `POST` на URL endpoint'а (httpx, таймауты, без редиректов), SSRF-проверка
-   перед каждой попыткой, подпись `X-Signature: t=<unix>,v1=<hmac_sha256(secret, "{t}.{body}")>`.
+3. **Отправка**: `POST` на URL endpoint'а (httpx, таймауты, без редиректов, без прокси из
+   окружения), SSRF-проверка перед каждой попыткой + пиннинг проверенного IP на уровне
+   TCP-коннекта (см. «Безопасность и лимиты»), подпись
+   `X-Signature: t=<unix>,v1=<hmac_sha256(secret, "{t}.{body}")>`.
 
 Тело вебхука — компактный JSON:
 
@@ -69,6 +72,32 @@ flowchart LR
 в `delivery_attempts` (код, ошибка, длительность). Гарантия — **at-least-once**: получатель
 должен быть готов к дублю (дедупликация по `event.id` из тела или `X-Event-Id`).
 
+## Безопасность и лимиты
+
+- **SSRF и DNS rebinding**: только `http`/`https`, редиректы не выполняются, прокси из
+  окружения отключены (`trust_env=False`). Хост проверяется по DNS: **все** полученные адреса
+  должны быть публичными (`ip.is_global` + исключение multicast/reserved — закрывает loopback,
+  RFC1918, link-local, CGNAT `100.64/10`, IPv4-mapped private, NAT64 и т.п.). При доставке
+  `PinnedNetworkBackend` (`app/services/delivery.py`) резолвит имя непосредственно перед
+  TCP-коннектом, проверяет адреса и подключается к проверенному IP; `Host` и TLS SNI/проверка
+  сертификата остаются на исходном имени. Поэтому DNS rebinding между проверкой и коннектом
+  не проходит: перерезолв на приватный адрес завершает попытку `unsafe url` без запроса.
+  `ALLOW_PRIVATE_ENDPOINTS=true` (пропускает пиннинг) — только для локальной разработки и тестов.
+- **Лимит тела запроса**: `MAX_REQUEST_BODY_BYTES` (по умолчанию 1 МиБ; `<= 0` — выключить).
+  `BodySizeLimitMiddleware` сначала проверяет `Content-Length`, а для chunked-запросов считает
+  реально прочитанные байты; при превышении — `413 {"detail":"Request body too large"}`
+  (с `X-Request-ID`).
+- **Прод-конфиг**: при `ENVIRONMENT=production` сервис не стартует с дефолтным
+  `API_KEY_PEPPER=change-me-in-production`. `DOCS_ENABLED=false` отключает `/docs`, `/redoc`
+  и `/openapi.json`. `/metrics` (API и воркера) не аутентифицируется — в проде закрывается
+  сетью/reverse proxy; воркер по умолчанию слушает `WORKER_METRICS_HOST=127.0.0.1`
+  (в docker-compose — `0.0.0.0`, чтобы порт 9100 был доступен для скрейпа).
+- **Согласованность конфига воркера**: при старте проверяется
+  `DELIVERY_BATCH_SIZE <= DELIVERY_MAX_CONCURRENCY` (хвост пачки не должен ждать семафор
+  дольше lease) и `DELIVERY_LOCK_TIMEOUT > DELIVERY_TOTAL_TIMEOUT`. Время в очереди
+  (`next_attempt_at` после ретрая, replay, cutoff retention) считается по часам БД
+  (`func.now()`), а не по часам воркеров.
+
 ## Наблюдаемость и эксплуатация
 
 - **Request ID**: API принимает `X-Request-ID` (до 64 символов) или генерирует свой и возвращает
@@ -77,7 +106,8 @@ flowchart LR
 - **Метрики** — два таргета для Prometheus, потому что процессы разные:
   - API `GET /metrics` — HTTP-метрики от `prometheus-fastapi-instrumentator`
     (`http_requests_total`, `http_request_duration_seconds` и т.п.);
-  - воркер `GET /metrics` на `WORKER_METRICS_PORT` (по умолчанию 9100; `0` — выключить) —
+  - воркер `GET /metrics` на `WORKER_METRICS_PORT` (по умолчанию 9100; `0` — выключить) и
+    `WORKER_METRICS_HOST` (по умолчанию `127.0.0.1`; в compose — `0.0.0.0`) —
     предметные метрики доставок:
     - `hookpost_deliveries_total{status}` — доставки, дошедшие до терминального статуса;
     - `hookpost_delivery_attempts_total{result}` — исходы отдельных попыток;
@@ -109,21 +139,21 @@ flowchart LR
 
 ```
 app/
-  main.py               # create_app, lifespan, /metrics, RequestContextMiddleware
+  main.py               # create_app, lifespan, /metrics, middleware (request_id, лимит тела)
   api/
     deps.py             # SessionDep, TenantDep (Bearer API-ключ), enforce_event_rate_limit
     v1/                 # events, endpoints, deliveries (+ /dlq), stats, health
   cli.py                # python -m app.cli create-tenant "Demo"
-  core/                 # config, logging, security, middleware (request_id), metrics, redis
+  core/                 # config (fail-fast валидаторы), logging, security, middleware, metrics, redis
   db/                   # Base, engine, session
   models/               # Tenant, Endpoint, Event, Delivery, DeliveryAttempt
   schemas/              # Pydantic-схемы запросов/ответов
-  services/             # signing, backoff, ssrf, delivery (httpx + классификация), rate_limit
+  services/             # signing, backoff, ssrf (is_global + DNS), delivery (httpx, pinned IP), rate_limit
   worker/               # python -m app.worker
     queue.py            # claim_batch (SKIP LOCKED + lease), recover_stale_deliveries
     dispatcher.py       # параллельная отправка, record_result (+ delivery_attempts), метрики
     poller.py           # цикл воркера, /metrics на отдельном порту, graceful shutdown
-    maintenance.py      # purge_expired_attempts (retention)
+    maintenance.py      # purge_expired_attempts (retention по индексу created_at)
 migrations/             # Alembic-миграции
 tests/                  # unit + integration
 sink/                   # фейковый получатель для e2e и демо
@@ -241,5 +271,9 @@ docker compose up --build
       `hookpost_deliveries_queue_size`), token bucket rate limiting в Redis
       (429 + `Retry-After`, fail-open), `GET /v1/dlq`, `GET /v1/stats` (success rate, p95),
       retention `delivery_attempts` в воркере
+- [x] Ревью-правки: пиннинг IP при TCP-коннекте (DNS rebinding), строгая проверка
+      `is_global`, лимит тела запроса (413), индексы под keyset-пагинацию и retention,
+      единые часы БД для очереди, fail-fast валидация конфига, `DOCS_ENABLED`,
+      loopback по умолчанию для `/metrics` воркера
 - [ ] Дашборд доставок
 - [ ] Деплой и нагрузочный тест (Locust), цифры в README

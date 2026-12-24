@@ -2,12 +2,12 @@
 
 import asyncio
 from collections.abc import Sequence
-from datetime import UTC, datetime, timedelta
+from typing import Any, cast
 from uuid import UUID
 
 import httpx
 import structlog
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import settings
@@ -65,7 +65,13 @@ async def record_result(
             delivery.status = DeliveryStatus.retrying
             delivery.last_error = result.error
             retry_delay_s = next_delay(delivery.attempts)
-            delivery.next_attempt_at = datetime.now(UTC) + timedelta(seconds=retry_delay_s)
+            # Время считает БД — как и claim/lease/recovery (func.now() в queue.py и
+            # maintenance.py): часы воркеров и Postgres могут расходиться, а
+            # next_attempt_at сравнивается именно с func.now() в claim_batch.
+            delivery.next_attempt_at = cast(
+                Any,
+                func.now() + func.make_interval(0, 0, 0, 0, 0, 0, retry_delay_s),
+            )
 
         session.add(
             DeliveryAttempt(
@@ -78,6 +84,9 @@ async def record_result(
         )
         await session.commit()
 
+        # Метрики — после успешного commit: откатившаяся транзакция счётчик не увеличивает,
+        # а падение процесса между commit и inc теряет один инкремент (счётчики в памяти
+        # и так сбрасываются при рестарте — это дешевле, чем транзакционный outbox).
         attempt_result = (
             "succeeded"
             if result.ok

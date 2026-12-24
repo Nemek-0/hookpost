@@ -1,14 +1,22 @@
 import json
+import socket
 from collections.abc import AsyncIterator, Callable
 from datetime import UTC, datetime
+from typing import Any
 from uuid import UUID, uuid4
 
+import httpcore
 import httpx
 import pytest
 
 from app.models.endpoint import Endpoint
 from app.models.event import Event
-from app.services.delivery import DeliveryResult, build_payload, deliver
+from app.services.delivery import (
+    DeliveryResult,
+    build_payload,
+    create_http_client,
+    deliver,
+)
 from app.services.signing import verify
 
 SECRET = "whsec_unit_test_secret"
@@ -225,3 +233,116 @@ async def test_non_http_scheme_rejected_even_when_private_allowed() -> None:
     assert result.retryable is False
     assert result.error is not None
     assert "unsupported scheme" in result.error
+
+
+class _RecordingBackend:
+    """Заглушка сетевого backend'а: запоминает host и сразу роняет коннект."""
+
+    def __init__(self) -> None:
+        self.hosts: list[str] = []
+
+    async def connect_tcp(self, host: str, port: int, **kwargs: Any) -> httpcore.AsyncNetworkStream:
+        self.hosts.append(host)
+        raise httpcore.ConnectError("stop before real socket")
+
+    async def connect_unix_socket(self, *args: Any, **kwargs: Any) -> Any:
+        raise httpcore.UnsupportedProtocol("no unix sockets")
+
+    async def sleep(self, seconds: float) -> None:
+        return None
+
+
+def _fake_resolver(ip: str, calls: list[tuple[str, int]]) -> Callable[..., list[tuple[Any, ...]]]:
+    def fake(host: str, port: int, *args: Any, **kwargs: Any) -> list[tuple[Any, ...]]:
+        calls.append((host, port))
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port))]
+
+    return fake
+
+
+def _swap_inner_backend(http_client: httpx.AsyncClient, inner: Any) -> None:
+    transport = http_client._transport
+    pool = transport._pool  # type: ignore[attr-defined]
+    pool._network_backend._inner = inner
+
+
+async def test_tcp_connects_to_validated_ip_not_to_hostname(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[str, int]] = []
+    monkeypatch.setattr(socket, "getaddrinfo", _fake_resolver("93.184.216.34", calls))
+    recording = _RecordingBackend()
+
+    async with create_http_client(allow_private=False) as http_client:
+        _swap_inner_backend(http_client, recording)
+        result = await deliver(
+            http_client,
+            _event(),
+            _endpoint("http://receiver.test/hook"),
+            attempt=1,
+            allow_private=False,
+            max_response_bytes=1024,
+        )
+
+    assert result.ok is False
+    assert result.retryable is True
+    assert result.error is not None
+    assert result.error.startswith("network error: ConnectError")
+    # TCP пошёл на проверенный IP, а не на имя (имя резолвилось бы ещё раз внутри anyio)
+    assert recording.hosts == ["93.184.216.34"]
+    # pre-check + резолв непосредственно перед коннектом
+    assert calls == [("receiver.test", 80), ("receiver.test", 80)]
+
+
+async def test_dns_rebinding_on_connect_is_rejected_without_connect(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[str, int]] = []
+
+    def fake(host: str, port: int, *args: Any, **kwargs: Any) -> list[tuple[Any, ...]]:
+        calls.append((host, port))
+        # первый ответ (pre-check) публичный, второй (момент коннекта) — loopback
+        ip = "93.184.216.34" if len(calls) == 1 else "127.0.0.1"
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake)
+    recording = _RecordingBackend()
+
+    async with create_http_client(allow_private=False) as http_client:
+        _swap_inner_backend(http_client, recording)
+        result = await deliver(
+            http_client,
+            _event(),
+            _endpoint("http://rebind.test/hook"),
+            attempt=1,
+            allow_private=False,
+            max_response_bytes=1024,
+        )
+
+    assert len(calls) == 2
+    # до TCP не дошло: перерезолв на коннекте отверг приватный адрес
+    assert recording.hosts == []
+    assert result.ok is False
+    assert result.retryable is False
+    assert result.error is not None
+    assert result.error.startswith("unsafe url:")
+    assert "127.0.0.1" in result.error
+
+
+async def test_allow_private_bypasses_pinning_for_local_dev() -> None:
+    recording = _RecordingBackend()
+
+    async with create_http_client(allow_private=True) as http_client:
+        _swap_inner_backend(http_client, recording)
+        result = await deliver(
+            http_client,
+            _event(),
+            _endpoint("http://localhost:9000/hook"),
+            attempt=1,
+            allow_private=True,
+            max_response_bytes=1024,
+        )
+
+    assert recording.hosts == ["localhost"]
+    assert result.ok is False
+    assert result.retryable is True

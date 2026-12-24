@@ -5,8 +5,8 @@ import httpx
 import pytest
 from httpx import AsyncClient
 from prometheus_client import REGISTRY, generate_latest
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy import select, text
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from app.core.config import settings
 from app.models.delivery import Delivery, DeliveryAttempt, DeliveryStatus
@@ -214,3 +214,22 @@ async def test_purge_uses_configured_retention_days(
 
     monkeypatch.setattr(settings, "delivery_attempt_retention_days", 1)
     assert await purge_expired_attempts(session_factory) == 1
+
+
+async def test_keyset_and_retention_indexes_exist(db_engine: AsyncEngine) -> None:
+    async with db_engine.connect() as conn:
+        names = set(
+            (
+                await conn.execute(
+                    text(
+                        "SELECT indexname FROM pg_indexes "
+                        "WHERE tablename IN ('deliveries', 'delivery_attempts')"
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+    # ключ keyset-пагинации /v1/deliveries и /v1/dlq + индекс под retention-чистку попыток
+    assert "ix_deliveries_created_at_id" in names
+    assert "ix_delivery_attempts_created_at" in names

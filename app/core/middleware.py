@@ -1,4 +1,4 @@
-"""ASGI-мидлварь: X-Request-ID, контекст structlog и лог завершения запроса."""
+"""ASGI-мидлвари: X-Request-ID + контекст structlog, лог запроса и лимит размера тела."""
 
 import time
 from uuid import uuid4
@@ -7,10 +7,87 @@ import structlog
 from starlette.datastructures import Headers
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from app.core.config import settings
+
 log = structlog.get_logger(__name__)
 
 REQUEST_ID_HEADER = "X-Request-ID"
 MAX_REQUEST_ID_LEN = 64
+
+
+async def _send_json(send: Send, status_code: int, detail: str) -> None:
+    body = b'{"detail":"' + detail.encode() + b'"}'
+    await send(
+        {
+            "type": "http.response.start",
+            "status": status_code,
+            "headers": [
+                (b"content-type", b"application/json"),
+                (b"content-length", str(len(body)).encode()),
+            ],
+        }
+    )
+    await send({"type": "http.response.body", "body": body})
+
+
+class BodySizeLimitMiddleware:
+    """Не даёт принять тело запроса больше max_request_body_bytes (413).
+
+    Сначала проверяет Content-Length (без чтения тела), затем дочитывает тело до
+    предела и отдаёт его приложению как обычный ASGI-запрос. Chunked-запрос без
+    Content-Length тоже не может залить мегабайты в JSONB. Тело в пределах лимита
+    буферизуется (до 1 МиБ) — FastAPI всё равно читает его целиком в память.
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        limit = settings.max_request_body_bytes
+        if scope["type"] != "http" or limit <= 0:
+            await self.app(scope, receive, send)
+            return
+
+        content_length = Headers(scope=scope).get("content-length")
+        if content_length is not None:
+            try:
+                declared = int(content_length)
+            except ValueError:
+                declared = 0
+            if declared > limit:
+                await _send_json(send, 413, "Request body too large")
+                return
+
+        chunks: list[bytes] = []
+        total = 0
+        more_body = True
+        disconnect: Message | None = None
+        while more_body:
+            message = await receive()
+            if message["type"] != "http.request":
+                disconnect = message  # http.disconnect до конца тела
+                break
+            chunk = message.get("body", b"")
+            total += len(chunk)
+            if total > limit:
+                await _send_json(send, 413, "Request body too large")
+                return
+            chunks.append(chunk)
+            more_body = bool(message.get("more_body", False))
+
+        body = b"".join(chunks)
+        replayed = False
+
+        async def replay_receive() -> Message:
+            nonlocal replayed
+            if not replayed:
+                replayed = True
+                return {"type": "http.request", "body": body, "more_body": False}
+            if disconnect is not None:
+                return disconnect
+            return await receive()
+
+        await self.app(scope, replay_receive, send)
 
 
 class RequestContextMiddleware:

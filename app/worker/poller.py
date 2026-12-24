@@ -107,18 +107,18 @@ async def _amain() -> None:
         await engine.dispose()
 
 
-def start_metrics_server(port: int) -> bool:
+def start_metrics_server(port: int, host: str = "127.0.0.1") -> bool:
     """Поднять /metrics воркера на отдельном порту (метрики доставок — в его процессе)."""
     if port <= 0:
         return False
-    start_http_server(port, addr="0.0.0.0")
-    log.info("worker.metrics_started", port=port)
+    start_http_server(port, addr=host)
+    log.info("worker.metrics_started", host=host, port=port)
     return True
 
 
 def main() -> None:
     configure_logging()
-    start_metrics_server(settings.worker_metrics_port)
+    start_metrics_server(settings.worker_metrics_port, settings.worker_metrics_host)
     try:
         asyncio.run(_amain())
     except KeyboardInterrupt:

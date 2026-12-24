@@ -1,10 +1,10 @@
 import base64
 import binascii
-from datetime import UTC, datetime
+from datetime import datetime
 from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Query, status
-from sqlalchemy import Select, and_, or_, select
+from sqlalchemy import Select, and_, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import SessionDep, TenantDep
@@ -147,12 +147,20 @@ async def replay_delivery(delivery_id: UUID, session: SessionDep, tenant: Tenant
     if delivery is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Delivery not found")
 
-    delivery.status = DeliveryStatus.pending
-    delivery.attempts = 0
-    delivery.next_attempt_at = datetime.now(UTC)
-    delivery.locked_until = None
-    delivery.last_error = None
-    delivery.response_status = None
+    # next_attempt_at — по часам БД (func.now()): с ними же сравнивает claim_batch
+    await session.execute(
+        update(Delivery)
+        .where(Delivery.id == delivery.id)
+        .values(
+            status=DeliveryStatus.pending,
+            attempts=0,
+            next_attempt_at=func.now(),
+            locked_until=None,
+            last_error=None,
+            response_status=None,
+        )
+        .execution_options(synchronize_session=False)
+    )
     await session.commit()
     await session.refresh(delivery)
     return DeliveryOut.model_validate(delivery)
